@@ -288,4 +288,64 @@ def test_abort_keeps_received_text_and_does_not_execute_partial_tools(streaming_
     value = service.sessions.get(key)
     assert any(row["text"] == "First streamed fragment. " for row in value["messages"])
     assert not value.get("liveStreaming")
-    assert not value["runtimeMessages"]
+    # A cancelled model stream retains the user's task but no partial tool calls.
+    assert any(
+        row.get("role") == "user" and "Stop this stream." in row.get("content", "") for row in value["runtimeMessages"]
+    )
+    assert not any(
+        row.get("tool_calls") or row.get("output") or row.get("extra", {}).get("actions")
+        for row in value["runtimeMessages"]
+    )
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_interrupted_tool_batch_has_matching_results_for_every_call(api, monkeypatch):
+    """Completed effects survive while unfinished calls remain explicitly uncertain."""
+    from vera.desktop.worker import DesktopAgent
+    from vera.environments.local import LocalEnvironment
+    from vera.models.test_models import DeterministicResponseAPIToolcallModel, DeterministicToolcallModel
+
+    actions = [
+        {"command": "echo first", "tool_call_id": "first"},
+        {"command": "echo second", "tool_call_id": "second"},
+    ]
+    if api == "chat":
+        model = DeterministicToolcallModel(outputs=[])
+        message = {"role": "assistant", "content": "Run two tools", "extra": {"actions": actions}}
+        message["tool_calls"] = [
+            {
+                "id": action["tool_call_id"],
+                "type": "function",
+                "function": {"name": "bash", "arguments": json.dumps({"command": action["command"]})},
+            }
+            for action in actions
+        ]
+    else:
+        model = DeterministicResponseAPIToolcallModel(outputs=[])
+        message = {
+            "object": "response",
+            "extra": {"actions": actions},
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": action["tool_call_id"],
+                    "name": "bash",
+                    "arguments": json.dumps({"command": action["command"]}),
+                }
+                for action in actions
+            ],
+        }
+    agent = DesktopAgent(model, LocalEnvironment(), system_template="", instance_template="{{task}}", mode="yolo")
+    agent.messages = [model.format_message(role="user", content="original task"), message]
+    agent.action_message = message
+    agent.action_outputs = [{"output": "already-written", "returncode": 0, "exception_info": None}]
+    frames = []
+    monkeypatch.setattr("vera.desktop.worker.send", lambda kind, **payload: frames.append({"type": kind, **payload}))
+    agent._checkpoint_actions()
+    checkpoint = frames[-1]["messages"]
+    assert len(agent.messages) == 2  # Checkpoints must not mutate the active loop's transcript.
+    results = checkpoint[2:]
+    assert len(results) == 2
+    assert {row.get("tool_call_id", row.get("call_id")) for row in results} == {"first", "second"}
+    assert "already-written" in str(results[0]) and "<returncode>0</returncode>" in str(results[0])
+    assert "Interrupted or not executed" in str(results[1]) and "<returncode>-1</returncode>" in str(results[1])

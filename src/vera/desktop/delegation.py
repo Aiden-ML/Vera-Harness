@@ -14,6 +14,7 @@ class DelegatedConversations:
     def __init__(self, sessions):
         self.sessions = sessions
         self.live = {}
+        self.children = {}
 
     def start(self, parent_id, parent, frame):
         call_id = frame["toolCallId"]
@@ -56,6 +57,7 @@ class DelegatedConversations:
         }
         self.sessions.store.save("delegated-session", key, child)
         parent.setdefault("delegatedRuns", {})[call_id] = key
+        self.children[parent_id, call_id] = key
         self.sessions.store.save("session", parent_id, parent)
         return self.details(child, args["task"], "running")
 
@@ -74,25 +76,31 @@ class DelegatedConversations:
         }
 
     def stream(self, parent, frame):
+        """Project live child deltas without loading the parent's complete history per token."""
         call_id = frame["parentToolCallId"]
-        key = parent.get("delegatedRuns", {}).get(call_id)
+        key = (
+            parent.get("delegatedRuns", {}).get(call_id)
+            if isinstance(parent, dict)
+            else self.children.get((parent, call_id))
+        )
         if not key:
             return
-        child = self.sessions.get(key)
         if frame["type"] == "stream_start":
+            child = self.sessions.get(key)
             previous = self.live.pop(key, None)
             if previous:
                 child["messages"].append(previous.history())
             self.live[key] = LiveReply(child["meta"].get("model"))
-            event = {"type": "agent_start"}
+            child.pop("liveStreaming", None)
+            self.sessions.store.save("delegated-session", key, child)
+            self.sessions.emit(key, {"type": "agent_start"})
         else:
             live = self.live.get(key)
             if live is None:
                 return
-            event = live.apply(frame)
-        child["liveStreaming"] = self.live[key].state
-        self.sessions.store.save("delegated-session", key, child)
-        self.sessions.emit(key, event)
+            with self.sessions.store.lock:
+                event = live.apply(frame)
+            self.sessions.stream(key, event)
 
     def finish(self, parent, frame):
         """Import only a host-owned trajectory under this desktop's artifacts directory."""
@@ -151,6 +159,7 @@ class DelegatedConversations:
         child["meta"]["messageCount"] = len(child["messages"])
         self.sessions.store.save("delegated-session", key, child)
         self.sessions.emit(key, {"type": "agent_settled", "aborted": result.get("status") != "Submitted"})
+        self.children.pop((child["meta"]["parentSessionId"], frame["toolCallId"]), None)
         return self.details(
             child, child["messages"][0]["text"], "done" if result.get("status") == "Submitted" else "failed"
         )

@@ -5,6 +5,7 @@ import os
 import subprocess
 import threading
 import time
+from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,11 +16,13 @@ from vera.desktop.events import LiveReply, assistant_message, history_message, m
 from vera.desktop.model_settings import ModelOptions, apply_reasoning
 from vera.desktop.performance import TaskObservation
 from vera.evolution.process import _kill_tree
+from vera.models.utils.openai_multimodal import DEFAULT_MULTIMODAL_REGEX, expand_multimodal_content
 from vera.terminal.session import TerminalSession
 from vera.utils.python_process import python_module_command
 from vera.utils.serialize import recursive_merge, strip_sensitive
 
 MAX_FOLLOW_UP_MESSAGES = 20
+STREAM_CHECKPOINT_SECONDS = 0.25
 
 
 class Sessions:
@@ -33,6 +36,9 @@ class Sessions:
         self.cancelled = set()
         self.interrupted = set()
         self.watchers = set()
+        self.live = {}
+        self.event_positions = {}
+        self.stream_checkpoints = {}
         self.base_config = config
         self.user_context_directory = store.directory / "user-context"
         self.usage = None
@@ -41,21 +47,54 @@ class Sessions:
         self.delegation = DelegatedConversations(self)
 
     def get(self, key: str) -> dict:
-        value = self.store.get("session", key)
-        if value is None:
-            value = self.store.get("delegated-session", key)
-        if value is None:
-            raise ValueError("Unknown session.")
-        return value
+        # Store-level callers may already hold this lock. Do not invert it with
+        # the session lock; baseline() owns the stronger atomic event boundary.
+        with self.store.lock:
+            value = self.store.get("session", key)
+            if value is None:
+                value = self.store.get("delegated-session", key)
+            if value is None:
+                raise ValueError("Unknown session.")
+            if position := self.event_positions.get(key):
+                value["sequence"] = max(value.get("sequence", 0), position[0])
+                value["meta"]["modifiedAt"] = max(value["meta"].get("modifiedAt", 0), position[1])
+            if live := self.live.get(key) or self.delegation.live.get(key):
+                value["liveStreaming"] = deepcopy(live.state)
+            return value
 
-    def emit(self, key: str, event: dict) -> None:
+    def emit(self, key: str, event: dict, *, transient: bool = False) -> None:
+        """Order live events in memory; durable boundaries also persist the replay cursor."""
         with self.lock:
+            sequence = self.event_positions[key][0] if key in self.event_positions else self.get(key)["sequence"]
+            position = (sequence + 1, int(time.time() * 1000))
+            if not transient:
+                value = self.get(key)
+                value["sequence"], value["meta"]["modifiedAt"] = position
+                kind = "delegated-session" if value["meta"].get("parentSessionId") else "session"
+                self.store.save(kind, key, value)
+            self.event_positions[key] = position
+            self.events.emit("onEvent", {"sessionId": key, "sequence": position[0], "event": event})
+            if event["type"] == "agent_settled":
+                self.forget_stream(key)
+
+    def stream(self, key: str, event: dict) -> None:
+        """Publish every delta immediately and bound crash recovery snapshots to four per second.
+
+        The caller holds the session lock. Reconnect baselines overlay the live
+        reply and cursor; lifecycle events persist both before cache eviction.
+        """
+        self.emit(key, event, transient=True)
+        now = time.monotonic()
+        if now >= self.stream_checkpoints.get(key, 0):
             value = self.get(key)
-            value["sequence"] += 1
-            value["meta"]["modifiedAt"] = int(time.time() * 1000)
             kind = "delegated-session" if value["meta"].get("parentSessionId") else "session"
             self.store.save(kind, key, value)
-            self.events.emit("onEvent", {"sessionId": key, "sequence": value["sequence"], "event": event})
+            self.stream_checkpoints[key] = now + STREAM_CHECKPOINT_SECONDS
+
+    def forget_stream(self, key: str) -> None:
+        """Release transient cursor state only after its final lifecycle event is durable."""
+        self.event_positions.pop(key, None)
+        self.stream_checkpoints.pop(key, None)
 
     def baseline(self, key: str) -> dict:
         with self.lock:
@@ -217,11 +256,12 @@ class Sessions:
             terminal = self.terminal(value, config)
             if document:
                 text = ""
+                skills = []
                 for part in document["parts"]:
                     if part["type"] == "text":
                         text += part["text"]
                     elif part["type"] == "skill":
-                        terminal.process("/skill " + part["id"])
+                        skills.append(part["id"])
                     elif part["type"] == "file":
                         path = Path(part["path"])
                         if path.is_absolute():
@@ -229,6 +269,8 @@ class Sessions:
                         text += '@"' + path.as_posix() + '"'
                     else:
                         raise ValueError("Unknown composer part.")
+                if skills:
+                    terminal.process("/skill " + ",".join(dict.fromkeys(skills)))
             original = text
             if images and not text.strip():
                 # Image-only input is a task, not the terminal's empty-input help command.
@@ -237,6 +279,8 @@ class Sessions:
                 text = "/" + terminal.run_mode + " " + text
             result = terminal.process(text)
             if result.kind != "task":
+                if _queued:
+                    value["queue"] = value.get("queue", [])[1:]
                 value["selections"] = {
                     "skills": terminal.skills,
                     "mcp": terminal.mcp,
@@ -245,6 +289,11 @@ class Sessions:
                     "plugins": terminal.config.get("plugins", {}).get("names"),
                 }
                 self.store.save("session", key, value)
+                if _queued:
+                    self.emit(
+                        key,
+                        {"type": "queue_update", "steering": [], "followUp": [row["text"] for row in value["queue"]]},
+                    )
                 reply = assistant_message({"content": result.message}, None)
                 value["messages"].append(history_message(reply))
                 self.store.save("session", key, value)
@@ -330,9 +379,8 @@ class Sessions:
                 )
             finally:
                 error_log.close()
-            process.stdin.write(json.dumps(request) + "\n")
-            process.stdin.flush()
             self.running[key] = process
+            queued_input = value.get("queue", [])[0] if _queued else None
             if _queued:
                 value["queue"] = value.get("queue", [])[1:]
             self.store.save("session", key, value)
@@ -352,24 +400,40 @@ class Sessions:
                 if self.usage
                 else None
             )
-            watcher = threading.Thread(target=self._watch, args=(key, process, request_path, observation), daemon=True)
+            watcher = threading.Thread(
+                target=self._watch, args=(key, process, request_path, observation, request, queued_input), daemon=True
+            )
             self.watchers.add(watcher)
             watcher.start()
 
-    def _watch(self, key, process, request_path, observation=None):
+    def _watch(self, key, process, request_path, observation=None, request=None, queued_input=None):
         completed = False
+        request_delivered = False
+        delivery_failed = False
+        history_received = False
         pending_message = None
         live = None
         try:
+            # Worker imports can delay stdin consumption. Never block the request
+            # handler or other chats while writing a large private request pipe.
+            if request is not None:
+                process.stdin.write(json.dumps(request) + "\n")
+                process.stdin.flush()
+                request_delivered = True
             for line in process.stdout:
                 frame = json.loads(line)
                 with self.lock:
-                    value = self.get(key)
                     if observation:
                         observation.observe(frame)
                     if frame.get("parentToolCallId") and frame["type"] in {"stream_start", "stream_delta"}:
-                        self.delegation.stream(value, frame)
+                        self.delegation.stream(key, frame)
                         continue
+                    if frame["type"] == "stream_delta" and live:
+                        with self.store.lock:
+                            event = live.apply(frame)
+                        self.stream(key, event)
+                        continue
+                    value = self.get(key)
                     if frame["type"] == "tools_ready":
                         configured = self.store.get("settings", "mcp", {})
                         from vera.tools.mcp import mcp_tool_name
@@ -395,15 +459,15 @@ class Sessions:
                             value["messages"].append(live.history())
                             self.emit(key, {"type": "turn_end", "message": live.message, "toolResults": []})
                         live = LiveReply(value["meta"].get("model"))
+                        self.live[key] = live
                         value["liveStreaming"] = live.state
                         self.store.save("session", key, value)
                         self.emit(key, {"type": "turn_start"})
                         self.emit(key, {"type": "message_start", "message": live.message})
-                    elif frame["type"] == "stream_delta" and live:
-                        event = live.apply(frame)
-                        value["liveStreaming"] = live.state
+                    elif frame["type"] == "runtime_history":
+                        history_received = True
+                        value["runtimeMessages"] = frame["messages"]
                         self.store.save("session", key, value)
-                        self.emit(key, event)
                     elif frame["type"] == "message":
                         if pending_message:
                             self.emit(key, {"type": "turn_end", "message": pending_message, "toolResults": []})
@@ -425,6 +489,7 @@ class Sessions:
                         if live:
                             self.emit(key, {"type": "message_end", "message": message})
                             live = None
+                            self.live.pop(key, None)
                             value.pop("liveStreaming", None)
                             self.store.save("session", key, value)
                         else:
@@ -472,10 +537,20 @@ class Sessions:
                 )
                 self.store.save("session", key, value)
                 self.emit(key, {"type": "turn_end", "message": message, "toolResults": []})
+        except (BrokenPipeError, ConnectionResetError):
+            delivery_failed = not request_delivered and queued_input is not None
+            if key not in self.cancelled and key not in self.interrupted:
+                self.events.emit(
+                    "onExtensionNotify", {"level": "error", "message": "任务进程通信失败，请检查本地运行记录。"}
+                )
         finally:
             request_path.unlink(missing_ok=True)  # Do not retain decrypted provider credentials.
             with self.lock:
                 value = self.get(key)
+                if delivery_failed and key not in self.cancelled:
+                    # A created process may exit before accepting its request.
+                    # Restore complete input once; an urgent follow-up stays first.
+                    value.setdefault("queue", []).insert(1 if key in self.interrupted else 0, queued_input)
                 if key in self.cancelled or key in self.interrupted or not completed:
                     value["lastRunResult"] = {
                         "exit_status": "Cancelled"
@@ -483,10 +558,32 @@ class Sessions:
                         else "WorkerFailed",
                         "submission": "",
                     }
+                if not completed:
+                    if not history_received and request is not None:
+                        # Cancellation can precede even the first worker import/query.
+                        # Preserve the submitted task without importing a provider SDK.
+                        task = {"role": "user", "content": request["task"]}
+                        value["runtimeMessages"].append(
+                            expand_multimodal_content(task, pattern=DEFAULT_MULTIMODAL_REGEX)
+                            if "<VERA_MULTIMODAL_CONTENT>" in request["task"]
+                            else task
+                        )
+                    value["runtimeMessages"].append(
+                        {
+                            "role": "user",
+                            "content": "The previous task stopped before completion. Inspect state before retrying unfinished actions.",
+                        }
+                    )
                 if live:
                     value["messages"].append(live.history())
+                self.live.pop(key, None)
                 value.pop("liveStreaming", None)
                 self.store.save("session", key, value)
+                if delivery_failed and key not in self.cancelled:
+                    self.emit(
+                        key,
+                        {"type": "queue_update", "steering": [], "followUp": [row["text"] for row in value["queue"]]},
+                    )
                 if pending_message:
                     self.emit(key, {"type": "turn_end", "message": pending_message, "toolResults": []})
                 self.store.checkpoint_session(self.get(key))
@@ -504,11 +601,15 @@ class Sessions:
                         )
                 self.emit(key, {"type": "agent_end", "messages": [], "willRetry": False})
                 self.emit(key, {"type": "agent_settled", "aborted": key in self.cancelled or key in self.interrupted})
-                queued = self.get(key).get("queue", []) if key not in self.cancelled else []
+                queued = (
+                    self.get(key).get("queue", [])
+                    if key not in self.cancelled and (not delivery_failed or key in self.interrupted)
+                    else []
+                )
                 self.interrupted.discard(key)
                 self.cancelled.discard(key)
                 self.watchers.discard(threading.current_thread())
-                if queued:
+                while queued and key not in self.running:
                     try:
                         self.prompt(key, **queued[0], _queued=True)
                     except Exception:
@@ -516,6 +617,8 @@ class Sessions:
                             "onExtensionNotify",
                             {"level": "error", "message": "排队消息启动失败，消息已保留，请取回后重试。"},
                         )
+                        break
+                    queued = self.get(key).get("queue", [])
 
     def clear_queue(self, key: str) -> dict:
         """Atomically return queued text, references and images before clearing them."""

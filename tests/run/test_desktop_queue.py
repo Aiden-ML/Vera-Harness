@@ -1,5 +1,7 @@
 """Verify queued input recovery and priority delivery with real isolated workers."""
 
+import io
+import threading
 import time
 from copy import deepcopy
 
@@ -158,3 +160,195 @@ def test_image_only_followup_does_not_stall_later_messages(queued_desktop, monke
     assert [row["text"] for row in users] == ["first", "", "after image"]
     assert users[1]["images"] == [image]
     assert service.invoke("getFollowUpMessages", {"sessionId": session_id}) == []
+
+
+def install_skill(service, name):
+    """Create a real selected skill with a unique instruction in the private test store."""
+    path = service.store.directory / "skills" / name / "SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(f"---\nname: {name}\ndescription: Queue fixture\n---\nINSTRUCTION_{name}\n", encoding="utf-8")
+    return {"type": "skill", "id": name, "label": name}
+
+
+def test_skill_only_followup_is_consumed_and_later_task_runs(queued_desktop):
+    service, session_id = queued_desktop
+    skill = install_skill(service, "queue-skill")
+    service.sessions.prompt(session_id, "first")
+    first = wait_for(lambda: pending(service))
+    service.sessions.prompt(session_id, "queue-skill", {"version": 1, "parts": [skill]})
+    service.sessions.prompt(session_id, "next task")
+    service.sessions.respond({"sessionId": session_id, "requestId": first["id"], "answer": "allow"})
+    approval = wait_for(
+        lambda: pending(service) if pending(service) and pending(service)["id"] != first["id"] else None
+    )
+    assert service.invoke("getFollowUpMessages", {"sessionId": session_id}) == []
+    service.sessions.respond({"sessionId": session_id, "requestId": approval["id"], "answer": "allow"})
+    wait_for(lambda: not service.sessions.baseline(session_id)["transcript"]["agentActive"])
+    value = service.sessions.get(session_id)
+    assert [row["text"] for row in value["messages"] if row["kind"] == "user"] == ["first", "next task"]
+    assert "INSTRUCTION_queue-skill" in str(value["runtimeMessages"])
+
+
+def test_all_explicit_skill_references_reach_the_model(queued_desktop):
+    service, session_id = queued_desktop
+    first = install_skill(service, "first-skill")
+    second = install_skill(service, "second-skill")
+    document = {"version": 1, "parts": [first, {"type": "text", "text": "Do this task"}, second, first]}
+    service.sessions.prompt(session_id, "Do this task", document)
+    approval = wait_for(lambda: pending(service))
+    service.sessions.respond({"sessionId": session_id, "requestId": approval["id"], "answer": "allow"})
+    wait_for(lambda: not service.sessions.baseline(session_id)["transcript"]["agentActive"])
+    history = str(service.sessions.get(session_id)["runtimeMessages"])
+    assert history.count("INSTRUCTION_first-skill") == 1
+    assert history.count("INSTRUCTION_second-skill") == 1
+
+
+def test_interrupt_keeps_completed_tools_in_the_next_workers_history(queued_desktop):
+    service, session_id = queued_desktop
+    service.sessions.base_config["model"]["outputs"] = [
+        {
+            "role": "assistant",
+            "content": "Write marker",
+            "extra": {"actions": [{"command": "echo persisted > marker.txt"}]},
+        },
+        {"role": "assistant", "content": "Next operation", "extra": {"actions": [{"command": "echo not-approved"}]}},
+    ]
+    service.sessions.prompt(session_id, "original task")
+    first = wait_for(lambda: pending(service))
+    service.sessions.respond({"sessionId": session_id, "requestId": first["id"], "answer": "allow"})
+    wait_for(lambda: pending(service) and pending(service)["id"] != first["id"])
+    service.sessions.base_config["model"]["outputs"] = [
+        {
+            "role": "assistant",
+            "content": "Done",
+            "extra": {"actions": [{"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}]},
+        },
+    ]
+    service.sessions.prompt(session_id, "urgent follow-up", interrupt=True)
+    approval = wait_for(
+        lambda: (
+            pending(service)
+            if pending(service) and service.sessions.get(session_id)["messages"][-1].get("text") == "Done"
+            else None
+        )
+    )
+    history = str(service.sessions.get(session_id)["runtimeMessages"])
+    assert "original task" in history and "urgent follow-up" in history
+    assert "echo persisted > marker.txt" in history
+    assert "<output>" in history and "<returncode>0</returncode>" in history
+    assert "not-approved" not in history
+    service.sessions.respond({"sessionId": session_id, "requestId": approval["id"], "answer": "allow"})
+    wait_for(lambda: not service.sessions.baseline(session_id)["transcript"]["agentActive"])
+
+
+def test_slow_request_pipe_does_not_block_prompt_or_session_access(queued_desktop, monkeypatch):
+    service, session_id = queued_desktop
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+
+    class SlowInput:
+        def write(self, _):
+            entered.set()
+            assert release.wait(10)
+
+        def flush(self):
+            pass
+
+    class Worker:
+        stdin = SlowInput()
+        stdout = io.StringIO("")
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout):
+            return 0
+
+    monkeypatch.setattr("vera.desktop.sessions.subprocess.Popen", lambda *args, **kwargs: Worker())
+
+    def prompt():
+        service.sessions.prompt(session_id, "large request")
+        returned.set()
+
+    sender = threading.Thread(target=prompt)
+    sender.start()
+    try:
+        assert entered.wait(5)
+        assert returned.wait(2), "Request writing blocked prompt while holding the session lock."
+        assert service.sessions.baseline(session_id)["transcript"]["agentActive"]
+        service.sessions.abort(session_id)
+    finally:
+        release.set()
+        sender.join(timeout=10)
+    wait_for(lambda: not service.sessions.baseline(session_id)["transcript"]["agentActive"])
+    assert "large request" in str(service.sessions.get(session_id)["runtimeMessages"])
+
+
+@pytest.mark.parametrize("pipe_error", [BrokenPipeError, ConnectionResetError])
+def test_queued_request_pipe_failure_preserves_complete_input(queued_desktop, monkeypatch, pipe_error):
+    service, session_id = queued_desktop
+    service.sessions.prompt(session_id, "first")
+    first = wait_for(lambda: pending(service))
+    document = {"version": 1, "parts": [{"type": "text", "text": "recover this"}]}
+    images = [{"mimeType": "image/png", "data": "AQID"}]
+    service.sessions.prompt(session_id, "recover this", document, images)
+    # Validate only the delivery boundary; the real first worker remains intact.
+    config = service.sessions.config(service.sessions.get(session_id))
+    monkeypatch.setattr(service.sessions, "config", lambda _: deepcopy(config))
+    monkeypatch.setattr(service.providers, "definition", lambda _: {"imageInput": True})
+    value = service.sessions.get(session_id)
+    value["meta"]["model"] = {"provider": "fixture", "modelId": "images"}
+    service.store.save("session", session_id, value)
+
+    class Input:
+        def write(self, _):
+            raise pipe_error("worker exited before reading")
+
+    class Worker:
+        stdin = Input()
+        stdout = io.StringIO("")
+
+        def poll(self):
+            return 1
+
+    monkeypatch.setattr("vera.desktop.sessions.subprocess.Popen", lambda *args, **kwargs: Worker())
+    service.sessions.respond({"sessionId": session_id, "requestId": first["id"], "answer": "allow"})
+    wait_for(lambda: not service.sessions.baseline(session_id)["transcript"]["agentActive"])
+    recovered = service.invoke("clearQueue", {"sessionId": session_id})
+    assert recovered["followUp"] == ["recover this"]
+    assert recovered["followUpInputs"] == [{"document": document, "images": images}]
+    assert any(row["method"] == "onExtensionNotify" for row in service.events.read(0, 0)["events"])
+
+
+def test_interrupt_during_queued_delivery_starts_urgent_before_restored_input(queued_desktop, monkeypatch):
+    service, key = queued_desktop
+    previous = {"text": "old queued task", "document": None, "images": None}
+    urgent = {"text": "urgent", "document": None, "images": None}
+    value = service.sessions.get(key)
+    value["queue"] = [urgent]
+    service.store.save("session", key, value)
+    service.sessions.interrupted.add(key)
+
+    class Input:
+        def write(self, _):
+            raise BrokenPipeError("interrupted while delivering queued task")
+
+    class Worker:
+        stdin = Input()
+        stdout = io.StringIO("")
+
+    dispatched = []
+
+    def dispatch(session_id, **input_value):
+        dispatched.append(input_value["text"])
+        current = service.sessions.get(session_id)
+        current["queue"] = current["queue"][1:]
+        service.store.save("session", session_id, current)
+
+    monkeypatch.setattr(service.sessions, "prompt", dispatch)
+    process = Worker()
+    service.sessions.running[key] = process
+    service.sessions._watch(
+        key, process, service.store.directory / "request", request={"task": previous["text"]}, queued_input=previous
+    )
+    assert dispatched == ["urgent", "old queued task"]
+    assert not service.sessions.interrupted
