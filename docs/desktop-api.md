@@ -43,7 +43,9 @@ An authenticated local caller has desktop-owner authority. Use the method contra
 
 `prompt({sessionId,text,document?,images?,interrupt?})` starts an idle session or queues input behind an active task. The queue holds at most 20 messages and normally runs in first-in, first-out order. With `interrupt: true`, an active worker stops and the new input runs before existing follow-ups; those follow-ups keep their order. The same queue limit applies. Sending while the worker is stopping or sending a slash command during an active task fails explicitly. In the desktop composer, use Send now to request interruption.
 
-Queued input is removed only after its worker starts. If startup fails, the input remains available for recovery. `clearQueue({sessionId})` atomically clears the queue and returns `steering: []`, queued text in `followUp`, and complete input in `followUpInputs`. Each input contains its `document` (including file references) and `images`; plain text receives a text-only document. Use the returned input to restore the composer before retrying.
+Explicit Skill references in a composer document are deduplicated and selected together. A Skill-only input updates selections without starting a worker; when queued, it is consumed and the next input can proceed. Queued task inputs remain recoverable if worker startup or request delivery fails, unless explicitly cancelled.
+
+`clearQueue({sessionId})` atomically clears the queue and returns `steering: []`, queued text in `followUp`, and complete input in `followUpInputs`. Each input contains its `document` (including file references) and `images`; plain text receives a text-only document. Use the returned input to restore the composer before retrying.
 
 ## LAN and messaging
 

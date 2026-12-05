@@ -43,7 +43,9 @@ Content-Type: application/json
 
 `prompt({sessionId,text,document?,images?,interrupt?})` 在空闲会话启动任务，在运行中的会话排队。队列最多容纳 20 条消息，通常按先进先出顺序执行。传入 `interrupt: true` 时，停止当前 worker，让新消息先于已有队列执行；原队列内部顺序不变，同样受容量限制。worker 正在停止时发送消息，或任务运行中发送斜杠命令，均明确失败。桌面输入框的“立即发送”使用中断行为。
 
-排队消息仅在对应 worker 启动后移出队列，启动失败时保留供恢复。`clearQueue({sessionId})` 原子清空队列，返回 `steering: []`、`followUp` 中的排队文字，以及 `followUpInputs` 中的完整输入。每项输入包含 `document`（含文件引用）和 `images`；纯文字自动补成文字文档。重试前使用返回内容恢复输入框。
+输入文档中的显式 Skill 引用先去重，再一起选中。纯 Skill 输入只更新选择，不启动 worker；在队列中处理后移除，并继续处理下一项。排队任务输入在 worker 启动失败或请求传输失败时保留供恢复，明确取消时除外。
+
+`clearQueue({sessionId})` 原子清空队列，返回 `steering: []`、`followUp` 中的排队文字，以及 `followUpInputs` 中的完整输入。每项输入包含 `document`（含文件引用）和 `images`；纯文字自动补成文字文档。重试前使用返回内容恢复输入框。
 
 ## LAN 与消息渠道
 

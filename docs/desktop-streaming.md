@@ -35,11 +35,18 @@ Task performance receipts record milliseconds from task start: `runtimeReadyMs` 
 
 Each model reply starts a turn. Text and visible reasoning append to separate content blocks; tool argument fragments never execute. Complete tool calls are validated and, in confirm mode, wait for a scoped approval. Tool results precede turn completion. Stable UI identities avoid replaying a whole answer when it settles.
 
-The backend keeps a live display projection for reconnect. If stopped, received text remains in history and partial tool arguments stay display-only. A missing completion receipt produces an error. Opaque signatures and encrypted reasoning are retained for provider context replay; the reasoning panel displays readable content supplied by the provider.
+Root and delegated replies publish every delta through an in-memory live projection. Reconnect baselines combine that projection with the latest event sequence. Stream snapshots are written at most once per 250 ms; lifecycle boundaries also persist state. A service crash can therefore lose deltas received after the last durable snapshot.
+
+If stopped, received text remains in display history and partial tool arguments stay display-only. The worker checkpoints provider history before model requests and around tool execution. Interrupted history keeps the submitted task and completed tool results; pending calls receive an explicit uncertain result so the next task has matching tool-call results. Inspect state before retrying unfinished actions. A missing completion receipt produces an error. Opaque signatures and encrypted reasoning are retained for provider context replay; the reasoning panel displays readable content supplied by the provider.
+
+The watcher writes task input to the private worker pipe outside the request handler's session lock. A worker waiting to import the provider SDK therefore does not block the prompt request or access to other sessions. Cold SDK imports and provider response waits still contribute to task startup.
 
 ## Regression tests
 
 - `tests/run/test_desktop_streaming.py`: a local HTTP SSE peer pauses before completion; the backend must already expose text and reasoning, then retain final tools/usage. A second test aborts before completion.
+- `tests/run/test_desktop_streaming.py`: interrupted Chat Completions and Responses tool batches retain one result per call, including explicit uncertain results for unfinished calls.
+- `tests/run/test_desktop_performance.py`: a long-history token burst checks bounded snapshot writes, reconnect text and cursor consistency, and preservation of concurrent metadata edits.
+- `tests/run/test_desktop_queue.py`: checks Skill-only queue progress, multiple explicit Skills, interrupted-task history and a slow worker input pipe.
 - `desktop/tests/contracts/transcript/harness.integration.test.ts`: a real Python worker executes Bash; TypeScript consumes its event trace and checks reasoning, answer, tool completion and idle state.
 
 Run desktop interaction tests with `npm run test:ui` from `desktop/`. See [testing](testing.md) for environment setup and commands.
