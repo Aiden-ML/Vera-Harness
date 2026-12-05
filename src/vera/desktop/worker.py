@@ -37,9 +37,12 @@ class DesktopAgent(StatefulInteractiveAgent):
             register_project_tools(self.tool_registry, Path(workspace))
         self.prior_messages = []
         self.human_dispatched = False
+        self.action_message = None
+        self.action_outputs = []
 
     def query(self):
-        """Human mode runs exactly the submitted command without a model request."""
+        """Checkpoint input before querying; human mode runs exactly the submitted command."""
+        send("runtime_history", messages=self.messages)
         if self.config.mode != "human":
             if self.n_consecutive_format_errors:
                 send("retry", reason="format")
@@ -60,6 +63,34 @@ class DesktopAgent(StatefulInteractiveAgent):
         }
         self.add_messages(message)
         return message
+
+    def execute_actions(self, message: dict) -> list[dict]:
+        """Retain completed tool outputs while the inherited loop owns dispatch and approval."""
+        self.action_message, self.action_outputs = message, []
+        try:
+            return super().execute_actions(message)
+        finally:
+            self.action_message, self.action_outputs = None, []
+
+    def _checkpoint_actions(self) -> None:
+        """Build adapter-valid interrupted history, including one result per tool call.
+
+        Pending calls are explicitly uncertain, never executed from partial model
+        arguments. Actual model history remains untouched during the current run.
+        """
+        if self.action_message is None:
+            return
+        pending = len(self.action_message.get("extra", {}).get("actions", [])) - len(self.action_outputs)
+        outputs = self.action_outputs + [
+            {
+                "output": "",
+                "returncode": -1,
+                "exception_info": "Interrupted or not executed; inspect state before retrying.",
+            }
+            for _ in range(pending)
+        ]
+        observations = self.model.format_observation_messages(self.action_message, outputs, self.get_template_vars())
+        send("runtime_history", messages=self.messages + observations)
 
     def add_messages(self, *messages: dict) -> list[dict]:
         if not self.messages and self.prior_messages:
@@ -124,6 +155,7 @@ class DesktopAgent(StatefulInteractiveAgent):
         call_id = action.setdefault("tool_call_id", uuid4().hex)
         name = action.get("tool", "bash")
         arguments = action.get("arguments", {"command": action.get("command", "")})
+        self._checkpoint_actions()
         send("tool_start", toolCallId=call_id, toolName=name, args=arguments)
         try:
             with delegated_output(call_id) if name == "subagent_run" else nullcontext():
@@ -131,6 +163,8 @@ class DesktopAgent(StatefulInteractiveAgent):
         except BaseException:
             send("tool_end", toolCallId=call_id, toolName=name, result={"output": "Operation interrupted or finished."})
             raise
+        self.action_outputs.append(result)
+        self._checkpoint_actions()
         send("tool_end", toolCallId=call_id, toolName=name, result=result)
         return result
 

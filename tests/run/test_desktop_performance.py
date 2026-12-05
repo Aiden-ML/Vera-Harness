@@ -1,11 +1,13 @@
 """Exercise real local statistics persistence, request cohorts and task observation."""
 
+import json
 import time
 
 import pytest
 
-from vera.desktop.events import assistant_message
+from vera.desktop.events import EventBus, assistant_message
 from vera.desktop.performance import TaskObservation
+from vera.desktop.sessions import Sessions
 from vera.desktop.store import DesktopStore
 from vera.desktop.usage import UsageStats
 
@@ -92,3 +94,61 @@ def test_task_receipts_exclude_abnormal_response_times_and_keep_retry_outliers_v
     assert usage.query({"project": "other"})["performance"]["tasks"] == 0
     assert usage.query({"model": "local/other"})["performance"]["firstResponseMeanMs"] is None
     assert b"hello" not in usage.store.path.read_bytes()
+
+
+def test_long_stream_uses_bounded_writes_and_reconnect_keeps_exact_cursor(tmp_path, monkeypatch):
+    """A fast token burst must not rewrite a long session per token or lose live baselines."""
+    store = DesktopStore(tmp_path)
+    sessions = Sessions(store, None, EventBus())
+    value = store.create_session({"cwd": str(tmp_path)})
+    key = value["meta"]["sessionId"]
+    value["messages"] = [{"id": str(index), "kind": "user", "text": "x" * 2000, "timestamp": 0} for index in range(500)]
+    store.save("session", key, value)
+    saves = []
+    original_save = store.save
+
+    def save(kind, identifier, document):
+        if kind == "session":
+            saves.append(document["sequence"])
+        return original_save(kind, identifier, document)
+
+    monkeypatch.setattr(store, "save", save)
+    clock = [10.0]
+    monkeypatch.setattr("vera.desktop.sessions.time.monotonic", lambda: clock[0])
+
+    def frames():
+        yield {"type": "stream_start"}
+        for index in range(200):
+            yield {"type": "stream_delta", "update": {"type": "text_delta", "contentIndex": 0, "delta": "fragment "}}
+            if index == 99:
+                baseline = sessions.baseline(key)
+                assert baseline["transcript"]["streaming"]["text"] == "fragment " * 100
+                assert baseline["sequence"] == sessions.events.items[-1]["payload"]["sequence"]
+                baseline["transcript"]["streaming"]["text"] = "detached"
+                assert sessions.baseline(key)["transcript"]["streaming"]["text"] == "fragment " * 100
+                # A simultaneous metadata edit must survive the next stream checkpoint.
+                current = store.get("session", key)
+                current["meta"]["name"] = "Renamed while streaming"
+                store.save("session", key, current)
+                clock[0] += 0.3
+            if index == 100:
+                checkpoint = store.get("session", key)
+                assert checkpoint["liveStreaming"]["text"] == "fragment " * 101
+                assert checkpoint["meta"]["name"] == "Renamed while streaming"
+        yield {"type": "finished", "messages": [], "cost": 0, "result": {"exit_status": "Submitted"}}
+
+    class Worker:
+        stdout = (json.dumps(frame) + "\n" for frame in frames())
+
+        def wait(self, timeout):
+            return 0
+
+    process = Worker()
+    sessions.running[key] = process
+    sessions._watch(key, process, tmp_path / "no-request")
+    assert len(saves) < 20
+    stored = store.get("session", key)
+    assert stored["messages"][-1]["text"] == "fragment " * 200
+    assert stored["meta"]["name"] == "Renamed while streaming"
+    assert stored["sequence"] == sessions.events.items[-1]["payload"]["sequence"]
+    assert not stored.get("liveStreaming") and not sessions.event_positions and not sessions.live
