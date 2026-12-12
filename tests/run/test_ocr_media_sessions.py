@@ -148,19 +148,18 @@ def test_catalog_reads_once_without_decoding_broken_session_images(service, tmp_
     service.store.image_layout(key, damaged, enabled=True)
     with sqlite3.connect(service.store.path) as db:
         db.execute("DELETE FROM image_blobs WHERE owner=?", (key,))
-    real_list = service.store.list
+    real_metas = service.store.session_metas
     catalog_reads = []
 
-    def metadata_only(kind, **options):
-        catalog_reads.append((kind, options))
-        assert options == {"decode_media": False}
-        return real_list(kind, **options)
+    def metadata_only():
+        catalog_reads.append("session")
+        return real_metas()
 
-    monkeypatch.setattr(service.store, "list", metadata_only)
+    monkeypatch.setattr(service.store, "session_metas", metadata_only)
     references = [{"sessionId": key}, {"sessionFile": healthy["meta"]["sessionFile"]}, {"sessionId": "missing"}]
     results = service.invoke("verifySessionCatalog", {"references": references})
     assert [row["status"] for row in results] == ["present", "present", "missing"]
-    assert catalog_reads == [("session", {"decode_media": False})]
+    assert catalog_reads == ["session"]
     assert len(service.invoke("listAllSessions")) == 2
     assert len(service.invoke("getLoadedSessions")) == 2
     assert service.invoke("openSession", {"filePath": healthy["meta"]["sessionFile"]}) == healthy["meta"]

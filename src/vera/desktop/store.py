@@ -72,6 +72,18 @@ class DesktopStore:
                 db.execute("DELETE FROM image_blobs WHERE owner=?", (key,))
                 db.execute("DELETE FROM image_layouts WHERE owner=?", (key,))
 
+    def session_metas(self) -> list[dict]:
+        """Read detached catalog metadata without materializing transcripts or image payloads.
+
+        Read the current session documents directly so renames, archives and
+        deletes remain visible without a separate cache or schema migration.
+        """
+        with self.lock, closing(sqlite3.connect(self.path)) as db:
+            return [
+                json.loads(row[0])
+                for row in db.execute("SELECT json_extract(value, '$.meta') FROM documents WHERE kind='session'")
+            ]
+
     def list(self, kind: str, *, decode_media: bool = True) -> list:
         """List detached documents; catalog callers can skip loading image blobs."""
         with self.lock, closing(sqlite3.connect(self.path)) as db:

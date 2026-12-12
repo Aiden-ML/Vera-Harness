@@ -60,7 +60,7 @@ class DesktopService:
         self.remote_channels = RemoteChannels(self)
 
     def metas(self) -> list[dict]:
-        return [value["meta"] for value in self.store.list("session", decode_media=False)]
+        return self.store.session_metas()
 
     def save_session(self, value: dict):
         """Keep catalog counts aligned when configuration or display history changes."""
