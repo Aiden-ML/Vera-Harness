@@ -7,7 +7,7 @@ const alias = { "@vera/contracts": resolve(import.meta.dirname, "src/contracts/i
 export default defineConfig({
 	main: { plugins: [externalizeDepsPlugin()], resolve: { alias } },
 	preload: {
-		plugins: [externalizeDepsPlugin({ exclude: ["semver"] })],
+		plugins: [externalizeDepsPlugin()],
 		resolve: { alias },
 		build: { rollupOptions: { output: { format: "cjs", entryFileNames: "index.cjs" } } },
 	},
